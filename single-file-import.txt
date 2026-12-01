@@ -1,0 +1,106 @@
+#ifndef SUPPORT_H
+#define SUPPORT_H
+#include <stdint.h>
+#include <stdbool.h>
+/* C-compatible fixed-capacity byte FIFO; reject newest on overflow. */
+typedef struct { uint8_t data[16], head, tail, count; } ByteQueue;
+static inline bool queue_push(ByteQueue *q, uint8_t x) {
+ if(q->count==16) return false;
+ q->data[q->head]=x; q->head=(q->head+1)%16; ++q->count; return true;
+}
+static inline bool queue_pop(ByteQueue *q, uint8_t *x) {
+ if(!q->count) return false;
+ *x=q->data[q->tail]; q->tail=(q->tail+1)%16; --q->count; return true;
+}
+static inline uint8_t crc8(const uint8_t *p, uint8_t n) {
+ uint8_t c=0; while(n--) { c^=*p++; for(uint8_t i=0;i<8;++i) c=(c&128)?(uint8_t)((c<<1)^7):(uint8_t)(c<<1); } return c;
+}
+#endif
+
+#ifndef CONTROLLER_H
+#define CONTROLLER_H
+
+class Debounce {
+ bool raw_=false, stable_=false; uint32_t changed_=0;
+public:
+ bool update(bool v,uint32_t now) { if(v!=raw_) { raw_=v;changed_=now; } if(uint32_t(now-changed_)>=25) stable_=raw_;return stable_; }
+};
+class Conveyor {
+public:
+ enum State { IDLE, RUN, FAULT };
+ State state=IDLE; ByteQueue jobs={}; uint32_t completed=0;
+ bool diverter=false; uint8_t pwm=0; const char *reason="none";
+private:
+ bool prev_=false, blocked_=false; uint32_t blockedAt_=0, travelAt_=0, gateAt_=0;
+ void trip(const char *why) { state=FAULT;reason=why;pwm=0;diverter=false;jobs=ByteQueue{}; }
+public:
+ void tick(uint32_t now,bool eye,bool estop,bool reset,char command,bool reject) {
+  if(estop) trip("ESTOP");
+  if(state==FAULT) {
+   if(!estop&&!eye&&(reset||command=='R')) { state=IDLE;reason="none";blocked_=false; }
+   prev_=eye;return;
+  }
+  if(command=='X') { state=IDLE;pwm=0;diverter=false;jobs=ByteQueue{};blocked_=false; }
+  if(command=='S'&&state==IDLE) { state=RUN;travelAt_=now; }
+  if(state!=RUN) {prev_=eye;return;}
+  pwm=180;
+  if(eye&&!blocked_) {blocked_=true;blockedAt_=now;}
+  if(!eye) blocked_=false;
+  if(blocked_&&uint32_t(now-blockedAt_)>=1500) {trip("JAM");prev_=eye;return;}
+  if(eye&&!prev_) {
+   bool wasEmpty=jobs.count==0;
+   if(!queue_push(&jobs,reject?1:0)) {trip("QUEUE_FULL");prev_=eye;return;}
+   if(wasEmpty) travelAt_=now;
+  }
+  if(diverter&&uint32_t(now-gateAt_)>=350) diverter=false;
+  if(jobs.count&&uint32_t(now-travelAt_)>=1000) {
+   uint8_t job=0;queue_pop(&jobs,&job);++completed;diverter=job!=0;gateAt_=now;travelAt_=now;
+  }
+  prev_=eye;
+ }
+};
+#endif
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <SPI.h>
+#include <Servo.h>
+
+Conveyor ctl; Debounce eyeFilter,resetFilter;Servo gate;
+
+void lcdNibble(uint8_t n,bool data) {
+ uint8_t b=(n<<4)|8|(data?1:0);
+ Wire.beginTransmission(0x27);Wire.write(b|4);Wire.write(b);Wire.endTransmission();delayMicroseconds(50);
+}
+void lcdByte(uint8_t b,bool data=false) {lcdNibble(b>>4,data);lcdNibble(b&15,data);}
+void lcdInit() {
+ delay(50);lcdNibble(3,false);delay(5);lcdNibble(3,false);delayMicroseconds(150);
+ lcdNibble(3,false);lcdNibble(2,false);lcdByte(0x28);lcdByte(0x0c);lcdByte(6);lcdByte(1);delay(2);
+}
+void lcdLine(uint8_t row,const char *s) {
+ lcdByte(row?0xc0:0x80);for(uint8_t i=0;i<16;++i) {lcdByte(*s?*s++:' ',true);}
+}
+void statusSPI(uint8_t value) {
+ digitalWrite(10,LOW);SPI.beginTransaction(SPISettings(1000000,MSBFIRST,SPI_MODE0));
+ SPI.transfer(value);SPI.endTransaction();digitalWrite(10,HIGH);
+}
+
+void setup() {
+ Serial.begin(115200);pinMode(2,INPUT_PULLUP);pinMode(4,INPUT_PULLUP);pinMode(5,INPUT_PULLUP);
+ pinMode(3,OUTPUT);analogWrite(3,0);pinMode(10,OUTPUT);digitalWrite(10,HIGH);
+ gate.attach(6);gate.write(0);Wire.begin();SPI.begin();lcdInit();
+ Serial.println("Conveyor: S=start X=stop R=reset; eye D2, emergency D4, reset D5");
+}
+void loop() {
+ uint32_t now=millis();char cmd=Serial.available()?Serial.read():0;
+ ctl.tick(now,eyeFilter.update(!digitalRead(2),now),!digitalRead(4),resetFilter.update(!digitalRead(5),now),cmd,analogRead(A0)>512);
+ analogWrite(3,ctl.pwm);gate.write(ctl.diverter?90:0);
+ static uint32_t last=0;
+ if(uint32_t(now-last)>=250) {
+  last=now;statusSPI(ctl.state==Conveyor::FAULT?4:ctl.state==Conveyor::RUN?2:1);
+  char line[17];snprintf(line,sizeof(line),"State:%d PWM:%u",ctl.state,ctl.pwm);lcdLine(0,line);
+  snprintf(line,sizeof(line),"Sorted:%lu",(unsigned long)ctl.completed);lcdLine(1,line);
+  Serial.print("state=");Serial.print(ctl.state);Serial.print(" queued=");Serial.print(ctl.jobs.count);
+  Serial.print(" completed=");Serial.print(ctl.completed);Serial.print(" fault=");Serial.println(ctl.reason);
+ }
+}
